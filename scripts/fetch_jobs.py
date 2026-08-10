@@ -81,7 +81,9 @@ def get_existing_ids() -> set:
     if not SHEETDB_API_URL:
         return set()
     try:
-        r = requests.get(SHEETDB_API_URL, timeout=30)
+        # ?ignore_cache=1 forces SheetDB to read the LIVE sheet instead of
+        # a cached snapshot -- critical after you've just cleared old rows.
+        r = requests.get(f"{SHEETDB_API_URL}?ignore_cache=1", timeout=30)
         r.raise_for_status()
         rows = r.json()
         return {row.get("id", "") for row in rows if row.get("id")}
