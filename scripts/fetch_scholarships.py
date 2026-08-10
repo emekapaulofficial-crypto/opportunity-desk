@@ -1,18 +1,13 @@
 """
-Scrapes scholarship listing pages and pushes classified rows to the same
-SheetDB sheet used for jobs, including a best-effort deadline extraction.
-
-Currently covers ScholarshipTab. Add more listing URLs to LISTING_PAGES as
-you find other free-to-scrape sources -- the scraping logic is generic
-enough to reuse for similarly structured sites.
-
-NOTE: no scholarship site publishes a public API, so this is HTML scraping.
-Page markup changes over time -- if this starts returning 0 results, open
-the listing URL in a browser, inspect the HTML, and update the CSS
-selectors below (marked with # SELECTOR).
+Scrapes scholarship listing pages across degree levels, and for each one:
+  - classifies funding level (fully funded / partial / unclear)
+  - classifies whether IELTS is required, not required, or not stated
+  - flags any explicit mention of Nigeria/Africa/developing-country eligibility
+  - extracts a deadline and works out if it's still OPEN or already CLOSED
+  - pushes ONLY genuinely new rows (never re-adds something already in the sheet)
 
 Env vars required:
-  SHEETDB_API_URL - same sheet as fetch_jobs.py
+  SHEETDB_API_URL - same sheet used by fetch_jobs.py
 
 Run: python scripts/fetch_scholarships.py
 """
@@ -25,26 +20,37 @@ import requests
 from bs4 import BeautifulSoup
 
 SHEETDB_API_URL = os.environ.get("SHEETDB_API_URL", "")
-TODAY = datetime.date.today().isoformat()
+TODAY = datetime.date.today()
 
+# Each listing page tagged with the degree level it covers.
 LISTING_PAGES = [
-    "https://scholarshiptab.com/scholarships/fully-funded",
-    "https://scholarshiptab.com/scholarships/undergraduate",
-    "https://scholarshiptab.com/scholarships/masters",
-    "https://scholarshiptab.com/scholarships/phd",
+    {"url": "https://scholarshiptab.com/scholarships/undergraduate", "level": "Undergraduate"},
+    {"url": "https://scholarshiptab.com/scholarships/masters", "level": "Masters"},
+    {"url": "https://scholarshiptab.com/scholarships/phd", "level": "PhD / Postgraduate"},
+    {"url": "https://scholarshiptab.com/scholarships/fully-funded", "level": "Mixed / Fully Funded"},
 ]
 
 HEADERS = {"User-Agent": "Mozilla/5.0 (compatible; OpportunityDeskBot/1.0)"}
 
+# --- Funding classifier ------------------------------------------------
 FULLY_FUNDED_PHRASES = [
     "fully funded", "full scholarship", "covers tuition", "tuition, accommodation",
     "stipend", "all expenses covered", "100% scholarship",
 ]
-PARTIAL_PHRASES = [
-    "partial scholarship", "tuition waiver only", "partial funding",
-]
+PARTIAL_PHRASES = ["partial scholarship", "tuition waiver only", "partial funding"]
 
-# Matches things like "Deadline: 15 October 2026", "Application Deadline: October 2026",
+# --- IELTS classifier ----------------------------------------------------
+IELTS_NOT_REQUIRED_PHRASES = [
+    "ielts not required", "no ielts", "without ielts", "ielts waived",
+    "ielts is not required", "english proficiency not required",
+]
+IELTS_MENTION_PHRASES = ["ielts"]
+
+# --- Nigeria / Africa eligibility hints -----------------------------------
+NIGERIA_PHRASES = ["nigeria", "nigerian"]
+AFRICA_PHRASES = ["africa", "sub-saharan", "developing countries", "developing country"]
+
+# Matches deadlines like "Deadline: 15 October 2026", "Deadline: October 2026",
 # "Deadline: 2026-10-15", "Closes 15 Oct 2026"
 DEADLINE_PATTERN = re.compile(
     r"(?:deadline|closes|closing date)[:\s]*"
@@ -53,10 +59,66 @@ DEADLINE_PATTERN = re.compile(
     re.IGNORECASE,
 )
 
+MONTHS = {
+    "january": 1, "february": 2, "march": 3, "april": 4, "may": 5, "june": 6,
+    "july": 7, "august": 8, "september": 9, "october": 10, "november": 11, "december": 12,
+}
+
 
 def extract_deadline(text: str) -> str:
     match = DEADLINE_PATTERN.search(text or "")
     return match.group(1) if match else ""
+
+
+def parse_deadline(deadline_str: str):
+    """Best-effort parse of the extracted deadline text into a date.
+    If only a month+year is given (no day), assumes the LAST day of that
+    month so we don't prematurely mark something closed."""
+    if not deadline_str:
+        return None
+    deadline_str = deadline_str.strip()
+
+    # Format: 2026-10-15
+    iso_match = re.match(r"(\d{4})-(\d{2})-(\d{2})", deadline_str)
+    if iso_match:
+        try:
+            return datetime.date(int(iso_match[1]), int(iso_match[2]), int(iso_match[3]))
+        except ValueError:
+            return None
+
+    # Format: "15 October 2026" or "October 2026"
+    parts = deadline_str.lower().split()
+    year = None
+    month = None
+    day = None
+    for p in parts:
+        if p.isdigit() and len(p) == 4:
+            year = int(p)
+        elif p.isdigit():
+            day = int(p)
+        elif p in MONTHS:
+            month = MONTHS[p]
+
+    if year and month:
+        if day:
+            try:
+                return datetime.date(year, month, day)
+            except ValueError:
+                return None
+        else:
+            # No day given -- assume last day of that month
+            if month == 12:
+                return datetime.date(year, 12, 31)
+            return datetime.date(year, month + 1, 1) - datetime.timedelta(days=1)
+
+    return None
+
+
+def classify_application_status(deadline_str: str) -> str:
+    parsed = parse_deadline(deadline_str)
+    if parsed is None:
+        return "UNKNOWN"
+    return "OPEN" if parsed >= TODAY else "CLOSED"
 
 
 def classify_funding(text: str) -> str:
@@ -70,11 +132,33 @@ def classify_funding(text: str) -> str:
     return "UNCLEAR"
 
 
+def classify_ielts(text: str) -> str:
+    t = (text or "").lower()
+    for phrase in IELTS_NOT_REQUIRED_PHRASES:
+        if phrase in t:
+            return "NOT REQUIRED"
+    for phrase in IELTS_MENTION_PHRASES:
+        if phrase in t:
+            return "REQUIRED"
+    return "NOT STATED"
+
+
+def classify_nigeria_note(text: str) -> str:
+    t = (text or "").lower()
+    for phrase in NIGERIA_PHRASES:
+        if phrase in t:
+            return "Nigeria mentioned directly -- good sign"
+    for phrase in AFRICA_PHRASES:
+        if phrase in t:
+            return "Africa/developing countries mentioned -- worth checking"
+    return "Not stated -- verify eligibility on listing page"
+
+
 def make_id(url: str) -> str:
     return hashlib.sha1(url.encode("utf-8")).hexdigest()[:12]
 
 
-def scrape_listing_page(url: str):
+def scrape_listing_page(url: str, level: str):
     rows = []
     try:
         r = requests.get(url, headers=HEADERS, timeout=20)
@@ -101,19 +185,25 @@ def scrape_listing_page(url: str):
         if not title or len(title) < 5:
             continue
 
+        deadline = extract_deadline(summary)
+
         rows.append({
             "id": make_id(link),
             "type": "scholarship",
             "source_platform": "ScholarshipTab",
             "title": title,
-            "company": "",  # not applicable
+            "company": "",
             "location": "",
             "salary": "",
+            "level": level,
             "sponsorship_status": classify_funding(summary),
+            "ielts_status": classify_ielts(summary),
+            "nigeria_note": classify_nigeria_note(summary),
+            "application_status": classify_application_status(deadline),
             "source_url": link,
-            "date_posted": "",  # ScholarshipTab listing pages don't expose this
-            "deadline": extract_deadline(summary),
-            "date_scraped": TODAY,
+            "date_posted": "",
+            "deadline": deadline,
+            "date_scraped": TODAY.isoformat(),
             "search_term": url,
             "notes": "",
         })
@@ -121,29 +211,57 @@ def scrape_listing_page(url: str):
     return rows
 
 
+def get_existing_ids() -> set:
+    if not SHEETDB_API_URL:
+        return set()
+    try:
+        r = requests.get(SHEETDB_API_URL, timeout=30)
+        r.raise_for_status()
+        rows = r.json()
+        return {row.get("id", "") for row in rows if row.get("id")}
+    except Exception as e:
+        print(f"Could not fetch existing IDs (continuing without dedup check): {e}")
+        return set()
+
+
 def push_to_sheetdb(rows: list):
     if not rows:
+        print("No new rows to push -- everything found was already in the sheet.")
         return
     chunk_size = 50
     for i in range(0, len(rows), chunk_size):
         chunk = rows[i:i + chunk_size]
         resp = requests.post(SHEETDB_API_URL, json={"data": chunk}, timeout=30)
-        print(f"Pushed {len(chunk)} rows -> status {resp.status_code}")
+        print(f"Pushed {len(chunk)} NEW rows -> status {resp.status_code}")
 
 
 def main():
     if not SHEETDB_API_URL:
         raise SystemExit("Missing SHEETDB_API_URL env var.")
 
+    print("Checking what's already in the sheet...")
+    existing_ids = get_existing_ids()
+    print(f"Sheet already has {len(existing_ids)} listings.")
+
     all_rows = []
     for page in LISTING_PAGES:
-        rows = scrape_listing_page(page)
-        print(f"{page}: {len(rows)} scholarships found")
+        rows = scrape_listing_page(page["url"], page["level"])
+        print(f"{page['url']}: {len(rows)} scholarships found")
         all_rows.extend(rows)
-        time.sleep(2)  # be polite
+        time.sleep(2)
 
     print(f"Total scholarships fetched: {len(all_rows)}")
-    push_to_sheetdb(all_rows)
+
+    new_rows = []
+    seen_this_run = set()
+    for row in all_rows:
+        if row["id"] in existing_ids or row["id"] in seen_this_run:
+            continue
+        seen_this_run.add(row["id"])
+        new_rows.append(row)
+
+    print(f"{len(new_rows)} of those are genuinely new -- pushing only these.")
+    push_to_sheetdb(new_rows)
 
 
 if __name__ == "__main__":
