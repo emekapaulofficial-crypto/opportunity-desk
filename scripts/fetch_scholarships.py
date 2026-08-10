@@ -30,7 +30,13 @@ LISTING_PAGES = [
     {"url": "https://scholarshiptab.com/scholarships/fully-funded", "level": "Mixed / Fully Funded"},
 ]
 
-HEADERS = {"User-Agent": "Mozilla/5.0 (compatible; OpportunityDeskBot/1.0)"}
+HEADERS = {
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                  "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8",
+    "Accept-Language": "en-US,en;q=0.9",
+    "Referer": "https://www.google.com/",
+}
 
 # --- Funding classifier ------------------------------------------------
 FULLY_FUNDED_PHRASES = [
@@ -215,7 +221,7 @@ def get_existing_ids() -> set:
     if not SHEETDB_API_URL:
         return set()
     try:
-        r = requests.get(SHEETDB_API_URL, timeout=30)
+        r = requests.get(f"{SHEETDB_API_URL}?ignore_cache=1", timeout=30)
         r.raise_for_status()
         rows = r.json()
         return {row.get("id", "") for row in rows if row.get("id")}
