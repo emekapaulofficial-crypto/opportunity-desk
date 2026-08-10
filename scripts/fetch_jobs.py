@@ -1,14 +1,8 @@
 """
-Fetches jobs from THREE platforms and pushes classified, deduplicated rows
-to a Google Sheet via SheetDB:
-
-  1. Careerjet   - broad aggregator, many countries (needs free affid)
-  2. Adzuna      - 16 countries, real employer-posted dates (needs free app_id/app_key)
-  3. Arbeitnow   - EU/remote board with a NATIVE visa-sponsorship filter,
-                   no API key required at all
+Fetches jobs from Adzuna + Arbeitnow, classifies visa-sponsorship status,
+and pushes ONLY NEW listings (never seen before) to a Google Sheet via SheetDB.
 
 Env vars required (set as GitHub Actions secrets):
-  CAREERJET_AFFID
   ADZUNA_APP_ID
   ADZUNA_APP_KEY
   SHEETDB_API_URL
@@ -21,40 +15,36 @@ import hashlib
 import datetime
 import requests
 
-CAREERJET_AFFID = os.environ.get("CAREERJET_AFFID", "")
 ADZUNA_APP_ID = os.environ.get("ADZUNA_APP_ID", "")
 ADZUNA_APP_KEY = os.environ.get("ADZUNA_APP_KEY", "")
 SHEETDB_API_URL = os.environ.get("SHEETDB_API_URL", "")
 
-CAREERJET_ENDPOINT = "http://public.api.careerjet.net/search"
 ADZUNA_ENDPOINT = "https://api.adzuna.com/v1/api/jobs/{country}/search/1"
 ARBEITNOW_ENDPOINT = "https://www.arbeitnow.com/api/job-board-api"
 
 TODAY = datetime.date.today().isoformat()
 
 # ---------------------------------------------------------------------------
-# Search plans per platform. Edit freely to match what your clients ask for.
-# ---------------------------------------------------------------------------
-CAREERJET_SEARCHES = [
-    {"keywords": "registered nurse visa sponsorship", "location": "Australia", "locale": "en_AU"},
-    {"keywords": "care assistant visa sponsorship", "location": "United Kingdom", "locale": "en_GB"},
-    {"keywords": "software developer visa sponsorship", "location": "Germany", "locale": "en_GB"},
-    {"keywords": "warehouse worker visa sponsorship", "location": "Canada", "locale": "en_CA"},
-    {"keywords": "sales manager visa sponsorship", "location": "United Kingdom", "locale": "en_GB"},
-    {"keywords": "hospitality visa sponsorship", "location": "Japan", "locale": "en_GB"},
-]
-
+# Search plan: countries x job categories that Nigerian skilled/manual
+# workers commonly get sponsored for. Edit this list any time -- add a row,
+# commit, done. Kept to ~8 combos to stay inside Adzuna's free monthly quota
+# (roughly 1000 calls/month, script runs 4x/day).
 # Adzuna country codes: gb, us, de, fr, nl, ca, au, in, br, pl, za, sg, mx, it, at
+# ---------------------------------------------------------------------------
 ADZUNA_SEARCHES = [
-    {"country": "au", "what": "visa sponsorship"},
-    {"country": "gb", "what": "visa sponsorship"},
-    {"country": "ca", "what": "visa sponsorship"},
-    {"country": "de", "what": "visa sponsorship"},
+    {"country": "au", "what": "construction visa sponsorship"},
+    {"country": "au", "what": "agriculture farm worker visa sponsorship"},
+    {"country": "au", "what": "aged care worker visa sponsorship"},
+    {"country": "au", "what": "skilled trade visa sponsorship"},
+    {"country": "gb", "what": "care worker visa sponsorship"},
+    {"country": "gb", "what": "construction visa sponsorship"},
+    {"country": "ca", "what": "agriculture worker visa sponsorship"},
+    {"country": "de", "what": "construction visa sponsorship"},
 ]
 
 # ---------------------------------------------------------------------------
-# Visa sponsorship keyword classifier (used for Careerjet & Adzuna, whose
-# results are NOT structurally tagged). Arbeitnow is tagged natively.
+# Visa sponsorship keyword classifier (Adzuna results aren't structurally
+# tagged, so we scan the text). Arbeitnow is tagged natively by the platform.
 # ---------------------------------------------------------------------------
 POSITIVE_PHRASES = [
     "visa sponsorship", "visa sponsorship considered", "sponsorship available",
@@ -84,59 +74,25 @@ def make_id(url: str) -> str:
 
 
 # ---------------------------------------------------------------------------
+# Duplicate prevention -- ask the sheet what it already has BEFORE fetching,
+# so we never re-add a listing that's already there.
+# ---------------------------------------------------------------------------
+def get_existing_ids() -> set:
+    if not SHEETDB_API_URL:
+        return set()
+    try:
+        r = requests.get(SHEETDB_API_URL, timeout=30)
+        r.raise_for_status()
+        rows = r.json()
+        return {row.get("id", "") for row in rows if row.get("id")}
+    except Exception as e:
+        print(f"Could not fetch existing IDs (continuing without dedup check): {e}")
+        return set()
+
+
+# ---------------------------------------------------------------------------
 # Platform fetchers -- each returns a list of normalized row dicts
 # ---------------------------------------------------------------------------
-def fetch_careerjet():
-    rows = []
-    if not CAREERJET_AFFID:
-        print("Skipping Careerjet (no CAREERJET_AFFID set)")
-        return rows
-
-    for search in CAREERJET_SEARCHES:
-        params = {
-            "keywords": search["keywords"],
-            "location": search["location"],
-            "locale_code": search["locale"],
-            "affid": CAREERJET_AFFID,
-            "user_ip": "1.1.1.1",
-            "user_agent": "Mozilla/5.0",
-            "url": "https://opportunitydesk.example.com/jobs",
-            "pagesize": 20,
-            "sort": "date",
-        }
-        try:
-            r = requests.get(CAREERJET_ENDPOINT, params=params, timeout=20)
-            r.raise_for_status()
-            jobs = r.json().get("jobs", [])
-        except Exception as e:
-            print(f"Careerjet search failed for {search}: {e}")
-            continue
-
-        for job in jobs:
-            url = job.get("url", "")
-            if not url:
-                continue
-            blob = f"{job.get('title','')} {job.get('description','')}"
-            rows.append({
-                "id": make_id(url),
-                "type": "job",
-                "source_platform": "Careerjet",
-                "title": job.get("title", ""),
-                "company": job.get("company", ""),
-                "location": job.get("locations", search["location"]),
-                "salary": job.get("salary", ""),
-                "sponsorship_status": classify_sponsorship(blob),
-                "source_url": url,
-                "date_posted": job.get("date", ""),  # Careerjet gives posted date
-                "deadline": "",  # not provided by this source
-                "date_scraped": TODAY,
-                "search_term": search["keywords"],
-                "notes": "",
-            })
-        time.sleep(1)
-    return rows
-
-
 def fetch_adzuna():
     rows = []
     if not ADZUNA_APP_ID or not ADZUNA_APP_KEY:
@@ -150,6 +106,7 @@ def fetch_adzuna():
             "app_key": ADZUNA_APP_KEY,
             "what": search["what"],
             "results_per_page": 20,
+            "sort_by": "date",  # newest first
             "content-type": "application/json",
         }
         try:
@@ -170,7 +127,6 @@ def fetch_adzuna():
             salary_min = job.get("salary_min")
             salary_max = job.get("salary_max")
             salary = f"{salary_min:.0f}-{salary_max:.0f}" if salary_min and salary_max else ""
-            # Adzuna 'created' looks like 2026-08-01T09:00:00Z -- keep date part only
             date_posted = (job.get("created") or "")[:10]
 
             rows.append({
@@ -181,10 +137,14 @@ def fetch_adzuna():
                 "company": company,
                 "location": location,
                 "salary": salary,
+                "level": "",
                 "sponsorship_status": classify_sponsorship(blob),
+                "ielts_status": "",
+                "nigeria_note": "",
+                "application_status": "",
                 "source_url": source_url,
                 "date_posted": date_posted,
-                "deadline": "",  # not provided by this source
+                "deadline": "",
                 "date_scraped": TODAY,
                 "search_term": search["what"] + " (" + search["country"] + ")",
                 "notes": "",
@@ -195,9 +155,6 @@ def fetch_adzuna():
 
 def fetch_arbeitnow():
     rows = []
-    # No API key required. visa_sponsorship=true is a STRUCTURAL filter,
-    # so anything returned here is genuinely tagged by the employer/platform,
-    # not keyword-guessed.
     params = {"visa_sponsorship": "true"}
     try:
         r = requests.get(ARBEITNOW_ENDPOINT, params=params, timeout=20)
@@ -226,8 +183,12 @@ def fetch_arbeitnow():
             "title": job.get("title", ""),
             "company": job.get("company_name", ""),
             "location": job.get("location", ""),
-            "salary": "",  # Arbeitnow rarely provides structured salary
-            "sponsorship_status": "SPONSORED",  # structurally verified, not guessed
+            "salary": "",
+            "level": "",
+            "sponsorship_status": "SPONSORED",  # structurally verified by platform
+            "ielts_status": "",
+            "nigeria_note": "",
+            "application_status": "",
             "source_url": url,
             "date_posted": date_posted,
             "deadline": "",
@@ -240,25 +201,40 @@ def fetch_arbeitnow():
 
 def push_to_sheetdb(rows: list):
     if not rows:
+        print("No new rows to push -- everything found was already in the sheet.")
         return
     chunk_size = 50
     for i in range(0, len(rows), chunk_size):
         chunk = rows[i:i + chunk_size]
         resp = requests.post(SHEETDB_API_URL, json={"data": chunk}, timeout=30)
-        print(f"Pushed {len(chunk)} rows -> status {resp.status_code}")
+        print(f"Pushed {len(chunk)} NEW rows -> status {resp.status_code}")
 
 
 def main():
     if not SHEETDB_API_URL:
         raise SystemExit("Missing SHEETDB_API_URL env var.")
 
+    print("Checking what's already in the sheet...")
+    existing_ids = get_existing_ids()
+    print(f"Sheet already has {len(existing_ids)} listings.")
+
     all_rows = []
-    all_rows += fetch_careerjet()
     all_rows += fetch_adzuna()
     all_rows += fetch_arbeitnow()
+    print(f"Fetched {len(all_rows)} total listings from all platforms.")
 
-    print(f"Total jobs fetched across all platforms: {len(all_rows)}")
-    push_to_sheetdb(all_rows)
+    # Keep only rows we haven't seen before, and de-duplicate within this
+    # batch too (in case the same job showed up in two searches).
+    new_rows = []
+    seen_this_run = set()
+    for row in all_rows:
+        if row["id"] in existing_ids or row["id"] in seen_this_run:
+            continue
+        seen_this_run.add(row["id"])
+        new_rows.append(row)
+
+    print(f"{len(new_rows)} of those are genuinely new -- pushing only these.")
+    push_to_sheetdb(new_rows)
 
 
 if __name__ == "__main__":
